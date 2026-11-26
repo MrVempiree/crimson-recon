@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Synthetic sample evidence for crimson-recon. No real host was scanned. -->
+<nmaprun scanner="nmap" version="7.94">
+  <host>
+    <status state="up" reason="synthetic"/>
+    <address addr="192.0.2.10" addrtype="ipv4"/>
+    <hostnames><hostname name="lab-web.example" type="PTR"/></hostnames>
+    <ports>
+      <port protocol="tcp" portid="22">
+        <state state="open" reason="syn"/>
+        <service name="ssh" product="OpenSSH" version="8.9p1"/>
+      </port>
+      <port protocol="tcp" portid="23">
+        <state state="open" reason="syn"/>
+        <service name="telnet" product="Linux telnetd"/>
+      </port>
+      <port protocol="tcp" portid="80">
+        <state state="open" reason="syn"/>
+        <service name="http" product="Apache httpd" version="2.4.49"/>
+      </port>
+      <port protocol="tcp" portid="443">
+        <state state="closed" reason="reset"/>
+        <service name="https"/>
+      </port>
+    </ports>
+  </host>
+  <host>
+    <status state="up" reason="synthetic"/>
+    <address addr="192.0.2.20" addrtype="ipv4"/>
+    <hostnames><hostname name="lab-db.example" type="PTR"/></hostnames>
+    <ports>
+      <port protocol="tcp" portid="3306">
+        <state state="open" reason="syn"/>
+        <service name="mysql" product="MySQL" version="5.7.38"/>
+      </port>
+      <port protocol="tcp" portid="6379">
+        <state state="open" reason="syn"/>
+        <service name="redis" product="Redis key-value store" version="6.2.6"/>
+      </port>
+    </ports>
+  </host>
+</nmaprun>

@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crimson-recon"
+version = "0.1.0"
+description = "Offline attack-surface review tool — prioritised exposure summaries from locally saved evidence files."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "Lavish Gangwar" }]
+keywords = ["red-team", "attack-surface", "nmap", "security-headers", "reporting"]
+
+[project.scripts]
+crimson-recon = "crimson_recon.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
