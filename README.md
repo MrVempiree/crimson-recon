@@ -58,8 +58,8 @@ Synthetic samples live in [`examples/`](examples/) — no real host was scanned 
 
 Points are additive and every rule is visible in [`src/crimson_recon/scoring.py`](src/crimson_recon/scoring.py):
 
-- Risky exposed services: Telnet 40, Redis/MongoDB/RDP/VNC 25, databases/SMB/Elasticsearch 20, …
-- Missing security headers: HSTS/CSP 15, X-Frame-Options 10, others 5
+- Risky exposed services: Telnet 40, Redis/MongoDB/RDP/VNC 25, databases/SMB/Elasticsearch 20, … Banner disclosure 2. A plain open port with no risky service and no banner scores 0 (reported once, together, as info) — ten ordinary ports no longer reach "low" on their own.
+- Missing security headers: HSTS/CSP 15, X-Frame-Options 10, others 5. Present headers are scored on their **values**, not just their presence: HSTS `max-age=0` scores 15 like a missing header, a short max-age 8, missing `includeSubDomains` 5; a CSP with `'unsafe-inline'`/`'unsafe-eval'` or wildcards scores up to 15; `X-Content-Type-Options` must be `nosniff`; `Referrer-Policy: unsafe-url` scores 5 (last value wins). Duplicate headers are all scored — a weak second value cannot hide behind a strict first one.
 - DNS: SPF `+all` 30, missing SPF or DMARC 15 each
 - Bands: ≥80 critical, ≥50 high, ≥25 medium, ≥10 low, else info
 

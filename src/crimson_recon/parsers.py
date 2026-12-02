@@ -41,13 +41,25 @@ class Host:
 
 @dataclass
 class HeaderSet:
-    """Parsed HTTP response headers from a saved text file."""
+    """Parsed HTTP response headers from a saved text file.
+
+    ``headers`` maps each lower-cased name to *all* of its values, in the
+    order seen: duplicate headers used to keep only the last value, which
+    hid weak values (a second, permissive CSP behind a strict one) and
+    made scoring wrong. :meth:`get` still returns one value (the last,
+    as before) for convenience; :meth:`get_all` returns every value and
+    is what scoring uses.
+    """
 
     status_line: str
-    headers: dict[str, str]
+    headers: dict[str, list[str]]
 
     def get(self, name: str) -> str | None:
-        return self.headers.get(name.lower())
+        values = self.headers.get(name.lower())
+        return values[-1] if values else None
+
+    def get_all(self, name: str) -> list[str]:
+        return list(self.headers.get(name.lower(), []))
 
 
 @dataclass
@@ -118,11 +130,12 @@ def parse_headers(text: str) -> HeaderSet:
     """Parse a saved HTTP response header block (e.g. from `curl -i` or Burp).
 
     Accepts text with or without a leading status line. Header names are
-    normalised to lowercase; repeated headers keep the last value.
+    normalised to lowercase; repeated headers keep *all* their values, in
+    order (see :class:`HeaderSet`).
     """
     lines = [ln.rstrip("\r\n") for ln in text.strip().splitlines()]
     status_line = ""
-    headers: dict[str, str] = {}
+    headers: dict[str, list[str]] = {}
     for idx, line in enumerate(lines):
         if not line.strip():
             continue
@@ -132,7 +145,7 @@ def parse_headers(text: str) -> HeaderSet:
         if ":" not in line:
             continue
         name, _, value = line.partition(":")
-        headers[name.strip().lower()] = value.strip()
+        headers.setdefault(name.strip().lower(), []).append(value.strip())
     return HeaderSet(status_line=status_line, headers=headers)
 
 

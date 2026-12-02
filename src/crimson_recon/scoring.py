@@ -7,6 +7,7 @@ No rule performs any network activity.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from .parsers import DnsRecord, HeaderSet, Host
@@ -27,15 +28,6 @@ RISKY_SERVICES: dict[str, tuple[int, str, str]] = {
     "snmp": (15, "SNMP exposed; community strings may leak configuration.", "Use SNMPv3 with authPriv and restrict by ACL."),
     "ldap": (10, "LDAP exposed; directory data may be enumerable.", "Require LDAPS/bind authentication and restrict access."),
     "smtp": (5, "SMTP service present — verify it is not an open relay.", "Confirm relay restrictions and enable SPF/DKIM/DMARC."),
-}
-
-SECURITY_HEADERS: dict[str, tuple[int, str]] = {
-    "strict-transport-security": (15, "Add Strict-Transport-Security to force HTTPS."),
-    "content-security-policy": (15, "Add a Content-Security-Policy to limit injection impact."),
-    "x-content-type-options": (5, "Add X-Content-Type-Options: nosniff."),
-    "x-frame-options": (10, "Add X-Frame-Options or CSP frame-ancestors to prevent clickjacking."),
-    "referrer-policy": (5, "Add a Referrer-Policy to limit referrer leakage."),
-    "permissions-policy": (5, "Add a Permissions-Policy to disable unused browser features."),
 }
 
 BANDS = [(80, "critical"), (50, "high"), (25, "medium"), (10, "low"), (0, "info")]
@@ -75,6 +67,7 @@ def severity_for(points: int) -> str:
 def score_host(host: Host) -> list[Finding]:
     findings: list[Finding] = []
     label = host.hostname or host.address or "host"
+    benign: list[Port] = []
     for port in host.open_ports:
         svc = port.service.lower()
         if svc in RISKY_SERVICES:
@@ -101,50 +94,279 @@ def score_host(host: Host) -> list[Finding]:
                 )
             )
         else:
-            findings.append(
-                Finding(
-                    severity="info",
-                    points=1,
-                    title=f"{label}: open port {port.portid}/{port.protocol} ({svc or 'unknown'})",
-                    detail="Open port with no risky-service rule matched. Confirm it is required.",
-                    remediation="Close or firewall any port that is not required for the service's purpose.",
-                    source="nmap",
-                )
+            # A plain open port with no risky service and no banner is not
+            # evidence of exposure by itself: the old code added >=1 point
+            # per port, so ten ordinary ports (e.g. a web server's usual
+            # set) scored "low" with nothing actually wrong. Benign ports
+            # are reported once, together, for 0 points.
+            benign.append(port)
+    if benign:
+        ports = ", ".join(f"{p.portid}/{p.protocol}" for p in benign)
+        findings.append(
+            Finding(
+                severity="info",
+                points=0,
+                title=f"{label}: {len(benign)} open port(s) with no risky service or banner ({ports})",
+                detail="Open ports with no risky-service rule matched and no version banner. Confirm each one is required.",
+                remediation="Close or firewall any port that is not required for the service's purpose.",
+                source="nmap",
             )
+        )
     return findings
+
+
+def _hsts_max_age(value: str) -> int | None:
+    match = re.search(r"max-age\s*=\s*\"?(\d+)\"?", value, re.IGNORECASE)
+    return int(match.group(1)) if match else None
+
+
+def _csp_directives(values: list[str]) -> dict[str, list[str]]:
+    """CSP directives across *all* values: browsers enforce every CSP
+    header, so a weak source in any one of them weakens the policy."""
+    directives: dict[str, list[str]] = {}
+    for value in values:
+        for part in value.split(";"):
+            tokens = part.strip().split()
+            if not tokens:
+                continue
+            directives.setdefault(tokens[0].lower(), []).extend(
+                t.lower() for t in tokens[1:]
+            )
+    return directives
+
+
+def _csp_frame_ancestors_restrictive(values: list[str]) -> bool:
+    """True when any CSP value's frame-ancestors blocks framing: browsers
+    enforce all policies, so the most restrictive one wins."""
+    directives = _csp_directives(values)
+    for source in directives.get("frame-ancestors", []):
+        if source in ("'none'", "'self'"):
+            return True
+    return False
 
 
 def score_headers(header_set: HeaderSet, target: str = "web target") -> list[Finding]:
     findings: list[Finding] = []
-    for name, (points, fix) in SECURITY_HEADERS.items():
-        # X-Frame-Options is satisfied by a CSP frame-ancestors directive.
-        if name == "x-frame-options":
-            csp = header_set.get("content-security-policy") or ""
-            if "frame-ancestors" in csp:
-                continue
-        if header_set.get(name) is None:
+
+    # --- Strict-Transport-Security: score the value, not the presence.
+    # max-age=0 is no enforcement at all (as bad as missing); a short
+    # max-age is partial; missing includeSubDomains is a smaller gap.
+    hsts_values = header_set.get_all("strict-transport-security")
+    if not hsts_values:
+        findings.append(
+            Finding(
+                severity=severity_for(15),
+                points=15,
+                title=f"{target}: missing strict-transport-security header",
+                detail="The saved response headers do not include strict-transport-security.",
+                remediation="Add Strict-Transport-Security to force HTTPS.",
+                source="headers",
+            )
+        )
+    else:
+        ages = [_hsts_max_age(v) for v in hsts_values]
+        if any(a is None or a == 0 for a in ages):
+            findings.append(
+                Finding(
+                    severity=severity_for(15),
+                    points=15,
+                    title=f"{target}: Strict-Transport-Security present but max-age is missing or 0",
+                    detail="max-age=0 (or no max-age) means browsers will not enforce HTTPS at all.",
+                    remediation="Set Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+                    source="headers",
+                )
+            )
+        elif any(a < 31536000 for a in ages if a is not None):
+            findings.append(
+                Finding(
+                    severity="low",
+                    points=8,
+                    title=f"{target}: Strict-Transport-Security max-age is short ({min(a for a in ages if a is not None)}s)",
+                    detail="A max-age under one year lets the protection lapse quickly for returning visitors.",
+                    remediation="Set Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+                    source="headers",
+                )
+            )
+        elif not any("includesubdomains" in v.lower() for v in hsts_values):
+            findings.append(
+                Finding(
+                    severity="low",
+                    points=5,
+                    title=f"{target}: Strict-Transport-Security lacks includeSubDomains",
+                    detail="Without includeSubDomains, subdomains can still be reached over plain HTTP.",
+                    remediation="Set Strict-Transport-Security: max-age=31536000; includeSubDomains.",
+                    source="headers",
+                )
+            )
+
+    # --- Content-Security-Policy: score the directives, not the presence.
+    # 'unsafe-inline' or a wildcard in script-src/default-src largely
+    # defeats XSS protection, so a present-but-weak CSP must not score
+    # full marks. Points are capped at the missing-header value (15).
+    csp_values = header_set.get_all("content-security-policy")
+    if not csp_values:
+        findings.append(
+            Finding(
+                severity=severity_for(15),
+                points=15,
+                title=f"{target}: missing content-security-policy header",
+                detail="The saved response headers do not include content-security-policy.",
+                remediation="Add a Content-Security-Policy to limit injection impact.",
+                source="headers",
+            )
+        )
+    else:
+        directives = _csp_directives(csp_values)
+        issues: list[str] = []
+        points = 0
+        script_sources = directives.get("script-src", directives.get("default-src", []))
+        if "'unsafe-inline'" in script_sources:
+            issues.append("'unsafe-inline' in script-src/default-src allows inline scripts")
+            points += 10
+        if "'unsafe-eval'" in script_sources:
+            issues.append("'unsafe-eval' in script-src/default-src allows eval()")
+            points += 5
+        wildcard_in = [
+            name
+            for name, sources in directives.items()
+            if "*" in sources or any(s.startswith("*.") for s in sources)
+        ]
+        if wildcard_in:
+            issues.append(f"wildcard source (*) in {', '.join(wildcard_in)} lets content load from anywhere")
+            points += 8
+        if "default-src" not in directives and "script-src" not in directives:
+            issues.append("no default-src or script-src directive, so scripts are unrestricted by default")
+            points += 8
+        if issues:
+            points = min(points, 15)
             findings.append(
                 Finding(
                     severity=severity_for(points),
                     points=points,
-                    title=f"{target}: missing {name} header",
-                    detail=f"The saved response headers do not include {name}.",
-                    remediation=fix,
+                    title=f"{target}: Content-Security-Policy is present but weakened",
+                    detail="; ".join(issues) + ".",
+                    remediation="Tighten the policy: default-src 'self', no 'unsafe-inline'/'unsafe-eval', no wildcards.",
                     source="headers",
                 )
             )
-    server = header_set.get("server")
-    if server and any(ch.isdigit() for ch in server):
+
+    # --- X-Content-Type-Options: only "nosniff" counts.
+    xcto_values = header_set.get_all("x-content-type-options")
+    if not xcto_values:
         findings.append(
             Finding(
-                severity="info",
-                points=2,
-                title=f"{target}: Server header discloses version ({server})",
-                detail="Version disclosure in the Server header helps attackers pick exploits.",
-                remediation="Remove or genericise the Server header and keep the stack patched.",
+                severity=severity_for(5),
+                points=5,
+                title=f"{target}: missing x-content-type-options header",
+                detail="The saved response headers do not include x-content-type-options.",
+                remediation="Add X-Content-Type-Options: nosniff.",
                 source="headers",
             )
         )
+    elif not any(v.strip().lower() == "nosniff" for v in xcto_values):
+        findings.append(
+            Finding(
+                severity=severity_for(5),
+                points=5,
+                title=f"{target}: X-Content-Type-Options is not nosniff",
+                detail=f"Value(s) {xcto_values} do not include nosniff, so browsers may MIME-sniff responses.",
+                remediation="Add X-Content-Type-Options: nosniff.",
+                source="headers",
+            )
+        )
+
+    # --- X-Frame-Options: satisfied by a restrictive CSP frame-ancestors.
+    # Otherwise the first value is what browsers honour.
+    if not _csp_frame_ancestors_restrictive(csp_values):
+        xfo_values = header_set.get_all("x-frame-options")
+        if not xfo_values:
+            findings.append(
+                Finding(
+                    severity=severity_for(10),
+                    points=10,
+                    title=f"{target}: missing x-frame-options header",
+                    detail="The saved response headers do not include x-frame-options, and no CSP frame-ancestors restricts framing.",
+                    remediation="Add X-Frame-Options or CSP frame-ancestors to prevent clickjacking.",
+                    source="headers",
+                )
+            )
+        elif xfo_values[0].strip().upper() not in ("DENY", "SAMEORIGIN"):
+            findings.append(
+                Finding(
+                    severity=severity_for(10),
+                    points=10,
+                    title=f"{target}: X-Frame-Options value does not restrict framing",
+                    detail=f"Value {xfo_values[0]!r} is not DENY or SAMEORIGIN (ALLOW-FROM is obsolete).",
+                    remediation="Add X-Frame-Options: DENY (or CSP frame-ancestors 'none').",
+                    source="headers",
+                )
+            )
+
+    # --- Referrer-Policy: the last value wins in browsers, so score it.
+    referrer_values = header_set.get_all("referrer-policy")
+    if not referrer_values:
+        findings.append(
+            Finding(
+                severity=severity_for(5),
+                points=5,
+                title=f"{target}: missing referrer-policy header",
+                detail="The saved response headers do not include referrer-policy.",
+                remediation="Add a Referrer-Policy to limit referrer leakage.",
+                source="headers",
+            )
+        )
+    else:
+        winning = referrer_values[-1].lower().split(",")[-1].strip()
+        if winning == "unsafe-url":
+            findings.append(
+                Finding(
+                    severity=severity_for(5),
+                    points=5,
+                    title=f"{target}: Referrer-Policy is unsafe-url",
+                    detail="unsafe-url sends the full URL — including paths and query strings that may contain tokens — to every origin.",
+                    remediation="Set Referrer-Policy: strict-origin-when-cross-origin (or stricter).",
+                    source="headers",
+                )
+            )
+
+    # --- Permissions-Policy: present but allowing * is barely better than missing.
+    pp_values = header_set.get_all("permissions-policy")
+    if not pp_values:
+        findings.append(
+            Finding(
+                severity=severity_for(5),
+                points=5,
+                title=f"{target}: missing permissions-policy header",
+                detail="The saved response headers do not include permissions-policy.",
+                remediation="Add a Permissions-Policy to disable unused browser features.",
+                source="headers",
+            )
+        )
+    elif any("=*" in v.replace(" ", "") or "=(*" in v.replace(" ", "") for v in pp_values):
+        findings.append(
+            Finding(
+                severity="info",
+                points=3,
+                title=f"{target}: Permissions-Policy allows a feature for all origins (*)",
+                detail="At least one feature is allowed for every origin, which gives embedded third parties broad access.",
+                remediation="Scope each feature to 'self' or () instead of *.",
+                source="headers",
+            )
+        )
+
+    for server in header_set.get_all("server"):
+        if server and any(ch.isdigit() for ch in server):
+            findings.append(
+                Finding(
+                    severity="info",
+                    points=2,
+                    title=f"{target}: Server header discloses version ({server})",
+                    detail="Version disclosure in the Server header helps attackers pick exploits.",
+                    remediation="Remove or genericise the Server header and keep the stack patched.",
+                    source="headers",
+                )
+            )
+            break
     return findings
 
 

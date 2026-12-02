@@ -84,6 +84,20 @@ class TestCli(unittest.TestCase):
         with self.assertRaises(SystemExit):
             main([])
 
+    def test_module_entry_point(self):
+        # python -m crimson_recon must work (the package ships __main__.py).
+        import runpy
+        import sys
+
+        saved_argv = sys.argv
+        sys.argv = ["crimson-recon", "--help"]
+        try:
+            with self.assertRaises(SystemExit) as ctx:
+                runpy.run_module("crimson_recon", run_name="__main__")
+            self.assertEqual(ctx.exception.code, 0)
+        finally:
+            sys.argv = saved_argv
+
 
 if __name__ == "__main__":
     unittest.main()

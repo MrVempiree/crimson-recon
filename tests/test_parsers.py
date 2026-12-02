@@ -49,6 +49,23 @@ class TestHeadersParser(unittest.TestCase):
         self.assertEqual(hs.status_line, "")
         self.assertEqual(hs.get("x-test"), "1")
 
+    def test_duplicate_headers_keep_all_values(self):
+        # Regression: duplicates kept only the last value, hiding weak
+        # ones from scoring.
+        hs = parse_headers(
+            "HTTP/1.1 200 OK\n"
+            "Content-Security-Policy: default-src 'self'\n"
+            "Content-Security-Policy: default-src * 'unsafe-inline'\n"
+            "Server: nginx\n"
+            "Server: Apache/2.4.49\n"
+        )
+        self.assertEqual(
+            hs.get_all("content-security-policy"),
+            ["default-src 'self'", "default-src * 'unsafe-inline'"],
+        )
+        self.assertEqual(hs.get_all("server"), ["nginx", "Apache/2.4.49"])
+        self.assertEqual(hs.get("server"), "Apache/2.4.49")  # last, as before
+
 
 class TestDnsParser(unittest.TestCase):
     def test_records_shape(self):
